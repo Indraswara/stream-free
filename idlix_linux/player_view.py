@@ -247,16 +247,35 @@ def _terminate_proc(proc):
         pass
 
 
-def _mint_with_cancel(action, cancel=None, timeout=60):
+def _extract_season_episodes(s_data):
+    """Extract episode list from either nested {'season': {'episodes': [...]}} or flat {'episodes': [...]}."""
+    if not isinstance(s_data, dict):
+        return []
+    season_obj = s_data.get("season")
+    if isinstance(season_obj, dict) and isinstance(season_obj.get("episodes"), list):
+        return season_obj["episodes"]
+    if isinstance(s_data.get("episodes"), list):
+        return s_data["episodes"]
+    return []
+
+
+def _mint_with_cancel(action, site_key=None, cancel=None, timeout=65):
     """Run the WebKitGTK Turnstile subprocess and terminate it cleanly if cancelled."""
     if cancel is not None and cancel.is_set():
         return None
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{APP_DIR}:{existing_pp}" if existing_pp else APP_DIR
+    cmd = [sys.executable, "-m", "idlix_linux.turnstile", str(action or "play")]
+    if site_key:
+        cmd.append(str(site_key))
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "idlix_linux.turnstile", str(action or "play")],
+            cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
     except Exception:
         return None
@@ -283,7 +302,19 @@ def _mint_with_cancel(action, cancel=None, timeout=60):
         out = proc.stdout.read().strip() if proc.stdout else ""
     except Exception:
         out = ""
+    try:
+        err_txt = proc.stderr.read().strip() if proc.stderr else ""
+    except Exception:
+        err_txt = ""
     if proc.returncode != 0 or not out:
+        if err_txt:
+            lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
+            for ln in reversed(lines):
+                if ln.startswith("Turnstile verification failed:"):
+                    raise api.ApiError(0, ln)
+            for ln in reversed(lines):
+                if "DeprecationWarning" not in ln and "Gtk-WARNING" not in ln:
+                    raise api.ApiError(0, ln)
         return None
     return out
 
@@ -793,7 +824,7 @@ class PlayerView:
             season_eps = None
             if need_season:
                 s_data = self.client.season(slug, cur_season)
-                season_eps = s_data.get("episodes") if isinstance(s_data, dict) else []
+                season_eps = _extract_season_episodes(s_data)
             return series_data, seasons, season_eps
 
         def ok(res):
@@ -869,7 +900,7 @@ class PlayerView:
 
         def fetch():
             s_data = self.client.season(slug, next_sn)
-            return s_data.get("episodes") if isinstance(s_data, dict) else []
+            return _extract_season_episodes(s_data)
 
         def ok(eps):
             if gen != self._play_gen:
@@ -984,7 +1015,7 @@ class PlayerView:
 
         def fetch():
             s_data = self.client.season(slug, season_num)
-            return s_data.get("episodes") if isinstance(s_data, dict) else []
+            return _extract_season_episodes(s_data)
 
         def ok(eps):
             if dgen != self._drawer_gen:
@@ -1569,7 +1600,9 @@ class PlayerView:
                 self.client,
                 content_type,
                 content_id,
-                lambda action: _mint_with_cancel(action, cancel),
+                lambda action, site_key=None: _mint_with_cancel(
+                    action, site_key=site_key, cancel=cancel
+                ),
                 on_status=set_status_async,
                 cancel=cancel,
             )

@@ -23,6 +23,7 @@ from .mpv import (
     MPV_EVENT_CLIENT_MESSAGE,
     MPV_EVENT_END_FILE,
     MPV_EVENT_FILE_LOADED,
+    MPV_EVENT_SHUTDOWN,
     Mpv,
 )
 
@@ -31,6 +32,7 @@ OSC_SCRIPT = os.path.join(APP_DIR, "assets", "idlix_osc.lua")
 MAX_SUBTITLE_BYTES = 2 * 1024 * 1024  # Spec limit: 2 MB
 MAX_IMPORTED_SUBTITLES = 8  # Spec limit: 8 imported subtitles per viewing
 CLAIM_REFRESH_INTERVAL_MS = 180000  # 3 min conservative refresh cadence
+MAX_AUTO_RECOVERIES = 2  # Auto-recover transient CDN drops / expired sessions up to 2x
 
 _INTRO_CHAPTER_RE = re.compile(
     r"\b(intro|opening|op|op\s*\d+|title\s*sequence|recap|theme|previously)\b",
@@ -220,7 +222,8 @@ def _choose_hwdec():
         return override
     if os.path.exists("/dev/nvidia0"):
         return "auto-safe"
-    return "vaapi,vaapi-copy"
+    # vaapi-copy avoids XWayland EGL/VAAPI zero-copy init errors while keeping GPU decode.
+    return "vaapi-copy,auto-safe"
 
 
 def _resolve_hwdec_setting(setting_val):
@@ -359,7 +362,10 @@ class PlayerView:
         self._redeemed_subs = []
         self._pending_resume = 0.0
         self._has_loaded = False
-        self._auto_recovered = False
+        self._last_redeemed = None
+        self._recovery_count = 0
+        self._loaded_at = 0.0
+        self._force_sw_decode = False
         self._up_next_dismissed = False
         self._skip_intro_done = False
         self._skip_outro_done = False
@@ -1568,7 +1574,10 @@ class PlayerView:
         if not is_recovery:
             self._imported_sub_count = 0
             self._imported_sub_paths = []
-            self._auto_recovered = False
+            self._recovery_count = 0
+            self._force_sw_decode = False
+        self._last_redeemed = None
+        self._loaded_at = 0.0
         self._up_next_dismissed = False
         self._skip_intro_done = False
         self._skip_outro_done = False
@@ -1796,6 +1805,7 @@ class PlayerView:
         GLib.idle_add(_upd)
 
     def _start_playback(self, redeemed, title, gen):
+        self._last_redeemed = redeemed
         self.window.realize()
         self.video_area.show()
         self.video_area.realize()
@@ -1812,6 +1822,7 @@ class PlayerView:
             redeemed["url"],
             on_qualities=lambda qs, act=0: self._on_feeder_qualities(gen, qs, act),
             preferred_quality=max_quality,
+            on_auth_expired=lambda code: self._on_feeder_auth_expired(gen, code),
         )
         self.feeder.start()
         self._redeemed_subs = list(redeemed.get("subtitles") or [])
@@ -1826,14 +1837,23 @@ class PlayerView:
         os.makedirs(store.CACHE_DIR, exist_ok=True)
         mpv_log = os.path.join(store.CACHE_DIR, "mpv.log")
 
+        hwdec_val = "no" if self._force_sw_decode else _resolve_hwdec_setting(
+            settings.get("hwdec", "auto")
+        )
+
         self.player = Mpv()
         options = [
             ("osc", "no"),
             ("vo", "gpu"),
             ("ao", "pulse,pipewire,alsa"),
-            ("hwdec", _resolve_hwdec_setting(settings.get("hwdec", "auto"))),
+            ("hwdec", hwdec_val),
             ("alang", str(settings.get("audio_lang") or "en")),
-            ("demuxer-lavf-o", "extension_picky=0"),
+            (
+                "demuxer-lavf-o",
+                "extension_picky=0,allowed_extensions=ALL,max_reload=20,http_persistent=1,http_multiple=1",
+            ),
+            ("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"),
+            ("demuxer-lavf-analyzeduration", "10"),
             ("msg-level", "all=warn"),
             ("log-file", mpv_log),
             ("keep-open", "no"),
@@ -1850,8 +1870,9 @@ class PlayerView:
             ("sub-ass-override", str(settings.get("sub_ass_override") or "strip")),
             ("volume-max", "100"),
             ("hls-bitrate", "max"),
-            ("network-timeout", "30"),
+            ("network-timeout", "35"),
             ("cache", "yes"),
+            ("cache-secs", "45"),
             ("demuxer-max-bytes", "64MiB"),
             ("demuxer-max-back-bytes", "16MiB"),
             ("demuxer-readahead-secs", "30"),
@@ -1965,12 +1986,55 @@ class PlayerView:
             if os.path.exists(filename):
                 self.player.command_async("sub-add", filename, "auto", label)
 
+    def _on_feeder_auth_expired(self, gen, status_code):
+        def _recover():
+            if gen != self._play_gen or not self._last_play_args:
+                return False
+            if self._recovery_count >= MAX_AUTO_RECOVERIES:
+                return False
+            pos = self.player.get_double("time-pos", 0.0) if (self.player and self.player.handle) else 0.0
+            self._recovery_count += 1
+            args = list(self._last_play_args)
+            if pos > 1.0:
+                args[6] = pos
+            self._start_play(
+                *args,
+                is_recovery=True,
+                status_message=f"Refreshing stream session (HTTP {status_code})…",
+            )
+            return False
+
+        GLib.idle_add(_recover)
+
+    def _try_auto_recover(self, pos, status_message, force_sw=False):
+        if not self._last_play_args:
+            return False
+        if self._recovery_count >= MAX_AUTO_RECOVERIES:
+            return False
+        self._recovery_count += 1
+        if force_sw:
+            self._force_sw_decode = True
+        args = list(self._last_play_args)
+        if pos and pos > 1.0:
+            args[6] = float(pos)
+        self._start_play(
+            *args,
+            is_recovery=True,
+            status_message=status_message,
+        )
+        return True
+
     def _poll_mpv_events(self):
         if self.player is None or self.player.handle is None:
             return False
+        # Reset recovery budget after 45s of uninterrupted playback
+        if self._has_loaded and self._recovery_count > 0 and self._loaded_at > 0:
+            if (time.monotonic() - self._loaded_at) >= 45.0:
+                self._recovery_count = 0
         for eid, payload in self.player.poll_events():
             if eid == MPV_EVENT_FILE_LOADED:
                 self._has_loaded = True
+                self._loaded_at = time.monotonic()
                 self._hide_overlay()
                 self._detect_chapters()
                 if self._play_meta:
@@ -2009,6 +2073,28 @@ class PlayerView:
                         self._last_play_args = tuple(args)
                     msg = payload.get("error_string") or "Stream error"
                     self.event_id = None
+                    # Mid-playback transient drop/error -> auto-recover at current pos
+                    if pos > 2.0 and self._try_auto_recover(
+                        pos, "Stream interrupted — reconnecting…"
+                    ):
+                        return False
+                    # Startup failure -> retry once locally with software decoding (no re-verification)
+                    if pos <= 2.0 and not self._force_sw_decode and self._last_redeemed:
+                        redeemed = self._last_redeemed
+                        gen = self._play_gen
+                        self._force_sw_decode = True
+                        self._teardown_mpv()
+                        self._show_loading(
+                            self._play_title,
+                            "Retrying playback with software decoding…",
+                        )
+                        try:
+                            self._start_playback(redeemed, self._play_title, gen)
+                            return False
+                        except Exception as exc:
+                            self._teardown_mpv()
+                            self._show_error(f"Could not start playback: {exc}")
+                            return False
                     self._teardown_mpv()
                     self._show_error(f"Stream ended with error: {msg}")
                     return False
@@ -2016,15 +2102,9 @@ class PlayerView:
                     pos = self.player.get_double("time-pos", 0.0) if self.player else 0.0
                     dur = self.player.get_double("duration", 0.0) if self.player else 0.0
                     self.event_id = None
-                    if dur > 120 and pos < dur - 35 and not self._auto_recovered and self._last_play_args:
-                        self._auto_recovered = True
-                        args = list(self._last_play_args)
-                        args[6] = max(0.0, pos)
-                        self._start_play(
-                            *args,
-                            is_recovery=True,
-                            status_message="Reconnecting stream…",
-                        )
+                    if dur > 120 and pos < dur - 35 and self._try_auto_recover(
+                        max(0.0, pos), "Reconnecting stream…"
+                    ):
                         return False
                     self._save_current_progress(sync=True)
                     self._mark_current_finished(dur)
@@ -2032,6 +2112,11 @@ class PlayerView:
                         return False
                     self.leave()
                     return False
+            elif eid == MPV_EVENT_SHUTDOWN:
+                self.event_id = None
+                self._teardown_mpv()
+                self._show_error("Video player stopped unexpectedly.")
+                return False
             elif eid == MPV_EVENT_CLIENT_MESSAGE and payload:
                 self._handle_osc_message(payload)
         self._update_prompt_overlays()

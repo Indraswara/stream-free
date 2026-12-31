@@ -612,6 +612,7 @@ class PlayerView:
 
     def _show_loading(self, title, status):
         self._push_osc_prompt("none")
+        self.video_area.hide()
         self._kicker_row.show_all()
         self._title_lbl.set_text(title)
         self._title_lbl.show()
@@ -624,9 +625,11 @@ class PlayerView:
         self._cancel_btn.show()
         self._btn_row.show()
         self._overlay_box.show()
+        self.widget.queue_draw()
 
     def _show_error(self, message):
         self._push_osc_prompt("none")
+        self.video_area.hide()
         self._kicker_row.show_all()
         self._spinner.stop()
         self._spinner.hide()
@@ -638,6 +641,7 @@ class PlayerView:
         self._cancel_btn.show()
         self._btn_row.show()
         self._overlay_box.show()
+        self.widget.queue_draw()
 
     def _hide_overlay(self):
         self._spinner.stop()
@@ -1793,6 +1797,7 @@ class PlayerView:
 
     def _start_playback(self, redeemed, title, gen):
         self.window.realize()
+        self.video_area.show()
         self.video_area.realize()
         gdk_win = self.video_area.get_window()
         if gdk_win is None:
@@ -2004,6 +2009,7 @@ class PlayerView:
                         self._last_play_args = tuple(args)
                     msg = payload.get("error_string") or "Stream error"
                     self.event_id = None
+                    self._teardown_mpv()
                     self._show_error(f"Stream ended with error: {msg}")
                     return False
                 elif reason == MPV_END_FILE_REASON_EOF:

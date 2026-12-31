@@ -1,11 +1,16 @@
 """Local HLS feeder: rewrites upstream playlists and streams segments to libmpv.
 
 The upstream CDN expects the redeem token as a query parameter on every
-playlist and segment request. libmpv cannot be told to add that parameter
-to child requests, so this loopback server adds it (scoped strictly to stream
-origins), preserves HTTP Range headers, reuses upstream TLS connections from a
-bounded shared pool, streams binary segments in chunks, and rewrites playlist
-links (including relative paths and URI attributes) to point back at itself.
+playlist and segment request, and frequently disguises HLS playlists/segments
+with decoy extensions (.json, .webp, .jpg, .png, .css, .js) or fake image
+headers. This loopback server:
+  - Adds the redeem token strictly on recorded stream origins,
+  - Rewrites playlist/segment URLs to clean local paths (.m3u8, .ts, .mp4, .key)
+    so FFmpeg never misidentifies video segments as image2/webp,
+  - Normalizes decoy Content-Types and strips verified fake image headers
+    prepended before MPEG-TS sync packets (0x47),
+  - Preserves HTTP Range headers, reuses upstream TLS connections from a
+    bounded shared pool, and streams binary segments in chunks.
 """
 
 import http.client
@@ -30,12 +35,22 @@ MAX_REDIRECTS = 5
 MAX_POOL_PER_ORIGIN = 8
 MAX_LOG_BYTES = 512 * 1024
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
+MAX_CAMOUFLAGE_SCAN = 4096
 RECOVERY_INTERVAL_MS = 5000
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _URI_RE = re.compile(r'URI="([^"]+)"')
 _RES_RE = re.compile(r'RESOLUTION=(\d+)x(\d+)')
 _BW_RE = re.compile(r'BANDWIDTH=(\d+)')
 _QUALITY_RUNGS = (240, 360, 480, 720, 1080, 1440, 2160)
+_MP4_BOXES = (b"ftyp", b"styp", b"moof", b"moov", b"sidx")
+_DECOY_CT_PREFIXES = (
+    "image/",
+    "text/",
+    "application/javascript",
+    "application/x-javascript",
+    "application/json",
+    "application/octet-stream",
+)
 _SSL_CTX = ssl.create_default_context()
 
 
@@ -59,6 +74,46 @@ def normalize_quality_height(width, height, bandwidth=0):
     if bw > 0:
         return 360
     return 0
+
+
+def find_mpegts_sync_offset(data):
+    """Return byte offset of verified 188-byte MPEG-TS packet alignment, or -1.
+
+    Requires at least 3 consecutive 0x47 sync bytes at 188-byte intervals
+    (4 when enough bytes are present) so encrypted/random payloads never false-match.
+    """
+    n = len(data)
+    if n < 377:
+        return 0 if (n >= 189 and data[0] == 0x47 and data[188] == 0x47) else -1
+    if data[0] == 0x47 and data[188] == 0x47 and data[376] == 0x47:
+        return 0
+    limit = min(MAX_CAMOUFLAGE_SCAN, n - 377)
+    pos = 1
+    while pos <= limit:
+        idx = data.find(0x47, pos, limit + 1)
+        if idx < 0:
+            break
+        if data[idx + 188] == 0x47 and data[idx + 376] == 0x47:
+            if idx + 564 >= n or data[idx + 564] == 0x47:
+                return idx
+        pos = idx + 1
+    return -1
+
+
+def inspect_segment_chunk(first, upstream_ct, allow_strip=True, kind="s"):
+    """Determine (normalized_content_type, strip_offset) for a media segment chunk."""
+    ct_low = (upstream_ct or "").split(";", 1)[0].strip().lower()
+    if kind == "m":
+        return "video/mp4", 0
+    if len(first) >= 8 and first[4:8] in _MP4_BOXES:
+        return "video/mp4", 0
+    if allow_strip and first:
+        off = find_mpegts_sync_offset(first)
+        if off >= 0:
+            return "video/mp2t", off
+    if not ct_low or any(ct_low.startswith(p) for p in _DECOY_CT_PREFIXES):
+        return "video/mp2t", 0
+    return upstream_ct, 0
 
 
 def _is_playlist_hint(url, content_type):
@@ -131,6 +186,10 @@ class Feeder:
         self._prefix = f"/g{self.session_token}"
         self._master_path = f"{self._prefix}/master.m3u8"
         self._proxy_path = f"{self._prefix}/f"
+        self._routes_lock = threading.Lock()
+        self._routes = {}  # id_str -> (absolute_url, inject_token, kind)
+        self._routes_rev = {}  # (absolute_url, inject_token, kind) -> path
+        self._next_route_id = 0
         self.on_qualities = on_qualities
         self._preferred_quality = max(0, int(preferred_quality or 0))
         self.qualities = []
@@ -168,16 +227,37 @@ class Feeder:
                 parsed = urllib.parse.urlparse(self.path)
                 is_master = parsed.path == feeder._master_path
                 inject_token = True
+                kind = "s"
+                target = ""
+
                 if is_master:
                     target = feeder.master_url
+                    kind = "p"
                 elif parsed.path == feeder._proxy_path:
                     qs = urllib.parse.parse_qs(parsed.query)
                     target = qs.get("u", [""])[0]
                     if qs.get("nt", ["0"])[0] == "1":
                         inject_token = False
+                        kind = "sub"
+                elif parsed.path.startswith(feeder._prefix + "/"):
+                    rest = parsed.path[len(feeder._prefix) + 1 :]
+                    parts = rest.split("/", 1)
+                    if len(parts) == 2:
+                        route_kind, leaf = parts
+                        rid = leaf.split(".", 1)[0]
+                        entry = feeder._resolve_route(rid)
+                        if entry is not None:
+                            target, inject_token, kind = entry
+                        else:
+                            self._send_simple(404, b"Unknown resource")
+                            return
+                    else:
+                        self._send_simple(404, b"Not found")
+                        return
                 else:
                     self._send_simple(404, b"Not found")
                     return
+
                 if not target:
                     self._send_simple(404, b"Missing target")
                     return
@@ -191,7 +271,7 @@ class Feeder:
                     "Referer": REFERER,
                     "Accept-Encoding": "identity",
                 }
-                likely_playlist = is_master or _is_playlist_hint(target, "")
+                likely_playlist = is_master or kind == "p" or _is_playlist_hint(target, "")
                 range_hdr = self.headers.get("Range")
                 if range_hdr and not likely_playlist:
                     req_headers["Range"] = range_hdr
@@ -222,11 +302,18 @@ class Feeder:
                         feeder._log(f"upstream HTTP {status} for {final_url[:120]}")
                     content_type = resp.getheader("Content-Type") or "application/octet-stream"
                     content_enc = (resp.getheader("Content-Encoding") or "").lower()
-                    is_playlist = is_master or _is_playlist_hint(final_url, content_type)
+                    is_playlist = is_master or kind == "p" or _is_playlist_hint(final_url, content_type)
 
                     if not send_body:
+                        out_ct = content_type
+                        if is_playlist:
+                            out_ct = "application/vnd.apple.mpegurl"
+                        elif kind in ("s", "m"):
+                            out_ct, _ = inspect_segment_chunk(
+                                b"", content_type, allow_strip=False, kind=kind
+                            )
                         self.send_response(status)
-                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Type", out_ct)
                         cl = resp.getheader("Content-Length")
                         if cl and not is_playlist:
                             self.send_header("Content-Length", cl)
@@ -271,7 +358,7 @@ class Feeder:
                         self.wfile.write(body)
                         return
 
-                    # Peek first chunk when unsure whether response is an HLS playlist.
+                    # Peek first chunk to catch disguised playlists or fake image headers on segments.
                     first = resp.read(CHUNK_SIZE)
                     if content_enc == "gzip" and first:
                         try:
@@ -293,8 +380,16 @@ class Feeder:
                             self.end_headers()
                             self.wfile.write(body)
                             return
+                        out_ct = content_type
+                        if kind in ("s", "m"):
+                            allow_strip = not bool(range_hdr)
+                            out_ct, strip_off = inspect_segment_chunk(
+                                raw, content_type, allow_strip=allow_strip, kind=kind
+                            )
+                            if strip_off > 0:
+                                raw = raw[strip_off:]
                         self.send_response(200 if status == 206 else status)
-                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Type", out_ct)
                         self.send_header("Content-Length", str(len(raw)))
                         self.end_headers()
                         self.wfile.write(raw)
@@ -316,17 +411,33 @@ class Feeder:
                         self.wfile.write(body)
                         return
 
-                    # Binary segment / subtitle / media: stream straight through.
+                    # Binary segment / subtitle / key: normalize decoy headers & strip fake TS prefix.
+                    out_ct = content_type
+                    strip_off = 0
+                    if kind in ("s", "m"):
+                        allow_strip = (not range_hdr) or range_hdr.strip().lower().startswith("bytes=0-")
+                        out_ct, strip_off = inspect_segment_chunk(
+                            first, content_type, allow_strip=allow_strip, kind=kind
+                        )
+                        if strip_off > 0:
+                            first = first[strip_off:]
+
                     self.send_response(status)
-                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Type", out_ct)
                     cl = resp.getheader("Content-Length")
                     use_close = cl is None
                     if cl is not None:
-                        self.send_header("Content-Length", cl)
+                        try:
+                            adj_cl = max(0, int(cl) - strip_off)
+                            self.send_header("Content-Length", str(adj_cl))
+                        except ValueError:
+                            self.send_header("Content-Length", cl)
                     else:
                         self.send_header("Connection", "close")
                         self.close_connection = True
                     for h in ("Accept-Ranges", "Content-Range", "Cache-Control"):
+                        if strip_off > 0 and h == "Content-Range":
+                            continue
                         v = resp.getheader(h)
                         if v:
                             self.send_header(h, v)
@@ -438,7 +549,32 @@ class Feeder:
         External subtitles default to inject_token=False so the stream token is
         never leaked to third-party subtitle hosts.
         """
-        return self._local(absolute_url, inject_token=inject_token)
+        ext = ".vtt"
+        low_path = urllib.parse.urlparse(absolute_url).path.lower()
+        for candidate in (".vtt", ".srt", ".ass", ".ssa", ".sub"):
+            if low_path.endswith(candidate):
+                ext = candidate
+                break
+        return self._register_route(
+            absolute_url, inject_token=inject_token, kind="sub", ext=ext
+        )
+
+    def _register_route(self, absolute_url, inject_token=True, kind="s", ext=".ts"):
+        key = (absolute_url, bool(inject_token), kind)
+        with self._routes_lock:
+            existing = self._routes_rev.get(key)
+            if existing is not None:
+                return f"http://127.0.0.1:{self.port}{existing}"
+            self._next_route_id += 1
+            rid = str(self._next_route_id)
+            path = f"{self._prefix}/{kind}/{rid}{ext}"
+            self._routes[rid] = (absolute_url, bool(inject_token), kind)
+            self._routes_rev[key] = path
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def _resolve_route(self, rid):
+        with self._routes_lock:
+            return self._routes.get(rid)
 
     def _is_stream_origin(self, hostname):
         if not hostname:
@@ -456,10 +592,10 @@ class Feeder:
     def _make_conn(self, scheme, host, port):
         if scheme == "https":
             conn = http.client.HTTPSConnection(
-                host, port or 443, timeout=15, context=_SSL_CTX
+                host, port or 443, timeout=20, context=_SSL_CTX
             )
         else:
-            conn = http.client.HTTPConnection(host, port or 80, timeout=15)
+            conn = http.client.HTTPConnection(host, port or 80, timeout=20)
         with self._conns_lock:
             self._all_conns.add(conn)
         return conn
@@ -516,8 +652,8 @@ class Feeder:
 
             resp = None
             conn = None
-            for attempt in range(2):
-                conn = self._acquire_conn(key)
+            for attempt in range(3):
+                conn = self._acquire_conn(key) if attempt == 0 else self._make_conn(*key)
                 try:
                     conn.request(method, target_path, headers=hdrs)
                     resp = conn.getresponse()
@@ -530,7 +666,7 @@ class Feeder:
                 ):
                     self._drop_conn(conn)
                     conn = None
-                    if attempt == 1 or self._closing.is_set():
+                    if attempt == 2 or self._closing.is_set():
                         raise
 
             if resp.status in _REDIRECT_CODES:
@@ -561,11 +697,9 @@ class Feeder:
             except Exception:
                 pass
 
-    def _local(self, absolute_url, inject_token=True):
-        extra = "" if inject_token else "&nt=1"
-        return (
-            f"http://127.0.0.1:{self.port}{self._proxy_path}"
-            f"?u={urllib.parse.quote(absolute_url, safe='')}{extra}"
+    def _local(self, absolute_url, inject_token=True, kind="s", ext=".ts"):
+        return self._register_route(
+            absolute_url, inject_token=inject_token, kind=kind, ext=ext
         )
 
     def _choose_default_quality(self, parsed_q):
@@ -637,23 +771,38 @@ class Feeder:
             header_lines.append(best[3])
             text = "\n".join(header_lines)
 
-        return self._rewrite(text, base)
+        return self._rewrite(text, base, is_master=True)
 
-    def _rewrite(self, text, base):
-        def replace_uri(match):
-            raw = match.group(1)
-            absolute = urllib.parse.urljoin(base, raw)
-            self._record_stream_origin(absolute)
-            return f'URI="{self._local(absolute, inject_token=True)}"'
-
-        text = _URI_RE.sub(replace_uri, text)
+    def _rewrite(self, text, base, is_master=False):
         out = []
         for line in text.splitlines():
             stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
+            if not stripped:
+                out.append(line)
+                continue
+            if stripped.startswith("#"):
+                if 'URI="' in line:
+                    upper = stripped.upper()
+                    if upper.startswith("#EXT-X-KEY") or upper.startswith("#EXT-X-SESSION-KEY"):
+                        uri_kind, uri_ext = "k", ".key"
+                    elif upper.startswith("#EXT-X-MAP"):
+                        uri_kind, uri_ext = "m", ".mp4"
+                    else:
+                        uri_kind, uri_ext = "p", ".m3u8"
+
+                    def replace_uri(match, uk=uri_kind, ue=uri_ext):
+                        raw = match.group(1)
+                        absolute = urllib.parse.urljoin(base, raw)
+                        self._record_stream_origin(absolute)
+                        return f'URI="{self._local(absolute, inject_token=True, kind=uk, ext=ue)}"'
+
+                    line = _URI_RE.sub(replace_uri, line)
                 out.append(line)
             else:
                 absolute = urllib.parse.urljoin(base, stripped)
                 self._record_stream_origin(absolute)
-                out.append(self._local(absolute, inject_token=True))
+                if is_master:
+                    out.append(self._local(absolute, inject_token=True, kind="p", ext=".m3u8"))
+                else:
+                    out.append(self._local(absolute, inject_token=True, kind="s", ext=".ts"))
         return "\n".join(out)
